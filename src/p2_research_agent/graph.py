@@ -6,7 +6,7 @@ from typing import Annotated, TypedDict
 
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
-
+from langgraph.types import interrupt
 from p2_research_agent import llm
 from p2_research_agent.calling import tool_spec
 from p2_research_agent.fc_loop import execute
@@ -23,6 +23,15 @@ class AgentState(TypedDict, total=False):
     messages: Annotated[list, merge]     # 带 reducer：节点 return 的列表拼到原有列表后面
     question: str
     step: int                            # 普通字段：每轮覆盖，轮数自己数
+
+class GatedState(AgentState, total=False):
+    """带人工关卡的图的状态：多一栏「关卡给了什么答案」"""
+    approved: bool
+
+async def human_gate(state: GatedState) -> dict:
+    """人工关卡：interrupt 把图挂起，等外面 Command(resume=...) 递答案进来。答案写进 approved"""
+    answer = interrupt({"question": "模型查到了，要不要继续？", "step": state.get("step")})
+    return {"approved": answer}
 
 _TOOLS = []
 _SEND = {"send": llm.post}
@@ -52,8 +61,9 @@ def more_to_do(state: AgentState) -> str:
         return END
     return "ask_model"
 
-def build_agent(send, models=None):
-    """组装图。send 是打电话方式（测试注入假的）；models 是工具表格（默认天气/人口/计算器）"""
+def build_agent(send, models=None, checkpointer=None):
+    """组装图。send 是打电话方式（测试注入假的）；models 是工具表格（默认天气/人口/计算器）；
+    checkpointer 默认 None（不存盘，S1 行为）；给了就按 thread_id 存盘/恢复"""
     from p2_research_agent.tools import CalcQuery, PopulationQuery, WeatherQuery
     global _TOOLS, _SEND
     _TOOLS = models or [WeatherQuery, PopulationQuery, CalcQuery]
@@ -62,8 +72,22 @@ def build_agent(send, models=None):
     g.add_node("ask_model", ask_model)
     g.add_edge(START, "ask_model")
     g.add_conditional_edges("ask_model", more_to_do, {"ask_model": "ask_model", END: END})
-    return g.compile()
+    return g.compile(checkpointer=checkpointer)
 
+def build_gated(send, checkpointer, models=None):
+    """带人工关卡的图：ask_model 收工后不直接 END，先过 human_gate（interrupt 挂起）；
+    gate 说继续（resume=True）就回 ask_model 再干，图在下一轮收工时仍会再过一次 gate。"""
+    from p2_research_agent.tools import CalcQuery, PopulationQuery, WeatherQuery
+    global _TOOLS, _SEND
+    _TOOLS = models or [WeatherQuery, PopulationQuery, CalcQuery]
+    _SEND["send"] = send
+    g = StateGraph(GatedState)
+    g.add_node("ask_model", ask_model)
+    g.add_node("human_gate", human_gate)
+    g.add_edge(START, "ask_model")
+    g.add_conditional_edges("ask_model", more_to_do, {"ask_model": "ask_model", END: "human_gate"})
+    g.add_edge("human_gate", "ask_model")
+    return g.compile(checkpointer=checkpointer)
 
 async def graph_events(question: str, *, send=llm.post, models=None, max_steps: int = MAX_STEPS):
     """把图跑起来，吐出和 M1 react_events 一样形状的事件流"""
